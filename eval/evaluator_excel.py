@@ -2,14 +2,43 @@
 
 import argparse
 import json
+from collections import deque
 from pathlib import Path
 from statistics import mean
-from time import perf_counter
+from time import monotonic, perf_counter, sleep
 
 from openpyxl import Workbook, load_workbook
+from requests import HTTPError
 
 from eval.eval_functions import score_answer, score_context
 from eval.rag_example import RAG
+
+
+class RateLimiter:
+    def __init__(self):
+        self.calls = deque()
+
+    def wait(self):
+        while True:
+            now = monotonic()
+            while self.calls and now - self.calls[0] >= 61:
+                self.calls.popleft()
+            if len(self.calls) < 10:
+                self.calls.append(now)
+                return
+            sleep(max(0.1, 61 - (now - self.calls[0])))
+
+
+def retry_rate_limit(call, limiter):
+    for attempt in range(4):
+        try:
+            return call()
+        except HTTPError as error:
+            if error.response is None or error.response.status_code != 429 or attempt == 3:
+                raise
+            print("Лимит API: ожидание 61 с перед повтором", flush=True)
+            sleep(61)
+            limiter.wait()
 
 
 def read_items(dataset_path):
@@ -39,15 +68,42 @@ def read_items(dataset_path):
 
 def evaluate(dataset_path, output_path=None):
     dataset_path = Path(dataset_path)
+    if output_path is None:
+        output_path = dataset_path.with_name(dataset_path.stem + "_results.xlsx")
+    output_path = Path(output_path)
+    if output_path.resolve() == dataset_path.resolve():
+        raise ValueError("Выберите для отчёта отдельный файл.")
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    progress_path = output_path.with_suffix(".progress.jsonl")
+    items = list(read_items(dataset_path))
+    if not items:
+        raise ValueError("В датасете нет вопросов.")
+
     system = RAG()
     results = []
-    for item in read_items(dataset_path):
+    if progress_path.exists():
+        with progress_path.open(encoding="utf-8") as progress:
+            results = [json.loads(line) for line in progress if line.strip()]
+        if len(results) > len(items) or any(
+            saved["question_id"] != item["question_id"]
+            or saved["question"] != item["question"]
+            or saved["gold_answer"] != item["gold_answer"]
+            or saved["gold_context"] != json.dumps(item["gold_context"], ensure_ascii=False)
+            for saved, item in zip(results, items)
+        ):
+            raise ValueError(f"Файл прогресса {progress_path} не соответствует датасету.")
+        print(f"Восстановлено {len(results)}/{len(items)} вопросов", flush=True)
+
+    limiter = RateLimiter()
+    for item in items[len(results):]:
+        limiter.wait()
         start = perf_counter()
-        prediction = system.rag(item["question"])
+        prediction = retry_rate_limit(lambda: system.rag(item["question"]), limiter)
         elapsed = perf_counter() - start
         context_scores = score_context(item["gold_context"], prediction["context"])
-        answer_score = score_answer(item["gold_answer"], prediction["answer"])
-        results.append({
+        limiter.wait()
+        answer_score = retry_rate_limit(lambda: score_answer(item["gold_answer"], prediction["answer"]), limiter)
+        row = {
             "question_id": item["question_id"],
             "question": item["question"],
             "gold_context": json.dumps(item["gold_context"], ensure_ascii=False),
@@ -57,9 +113,12 @@ def evaluate(dataset_path, output_path=None):
             **context_scores,
             "answer_correctness": answer_score["answer_correctness"],
             "time": elapsed,
-        })
-    if not results:
-        raise ValueError("В датасете нет вопросов.")
+        }
+        with progress_path.open("a", encoding="utf-8") as progress:
+            progress.write(json.dumps(row, ensure_ascii=False) + "\n")
+        results.append(row)
+        if len(results) % 10 == 0 or len(results) == len(items):
+            print(f"Оценено {len(results)}/{len(items)} вопросов", flush=True)
 
     report = Workbook()
     summary = report.active
@@ -76,11 +135,8 @@ def evaluate(dataset_path, output_path=None):
             if isinstance(cell.value, str):
                 cell.data_type = "s"  # Сохранить как текст, даже если ответ начинается с "=".
 
-    if output_path is None:
-        output_path = dataset_path.with_name(dataset_path.stem + "_results.xlsx")
-    if Path(output_path).resolve() == dataset_path.resolve():
-        raise ValueError("Выберите для отчёта отдельный файл.")
     report.save(output_path)
+    progress_path.unlink(missing_ok=True)
     return output_path
 
 

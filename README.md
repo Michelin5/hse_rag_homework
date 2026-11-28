@@ -137,3 +137,54 @@ answer_correctness = score_answer(gold_answer, answer)["answer_correctness"]
 
 - **+1 за Agentic RAG**, если агент сам решает, нужен ли дополнительный поиск.
 - **+1 за LangSmith**, если преподавателю доступен эксперимент с трассами RAG и метриками.
+
+## Реализация и запуск
+
+`pdfplumber` извлекает текст PDF постранично. Страницы без текстового слоя обрабатываются через `pypdfium2` и Tesseract OCR. Для каждой страницы сохраняются `doc_id`, организация и номер PDF-страницы. В текущем корпусе обработаны 55 отчётов и 3925 страниц, в том числе 381 страница через OCR.
+
+Текст делится на фрагменты по 600 символов с перекрытием. `FastEmbed` строит мультиязычные эмбеддинги моделью [paraphrase-multilingual-MiniLM-L12-v2](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2). `scikit-learn` строит TF-IDF индекс с русским стеммингом из `snowballstemmer`. Поиск объединяет векторное и лексическое ранжирование, учитывает упоминания организации и года и возвращает пять PDF-страниц. `deepseek-flash` генерирует краткий ответ по этим страницам. `openpyxl` записывает оценку в Excel. Модель и промпт LLM-судьи из `eval/eval_functions.py` не менялись.
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+curl -fL https://media.githubusercontent.com/media/polIINNa/hse_rag_homework/main/data/reports.zip -o /tmp/hse_rag_reports.zip
+python -m zipfile -e /tmp/hse_rag_reports.zip data/reports
+python extract_pages.py
+```
+
+Для сканированных страниц нужен установленный `tesseract` с языками `rus` и `eng`. Если языковые модели не установлены в системе, их нужно положить в `index/tessdata/` из [официального набора tessdata_fast](https://github.com/tesseract-ocr/tessdata_fast) и передать эту папку явно:
+
+```bash
+mkdir -p index/tessdata
+curl -fL https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/rus.traineddata -o index/tessdata/rus.traineddata
+curl -fL https://raw.githubusercontent.com/tesseract-ocr/tessdata_fast/main/eng.traineddata -o index/tessdata/eng.traineddata
+python ocr_empty_pages.py --tessdata-dir index/tessdata
+```
+
+Если языки уже доступны Tesseract, достаточно будет запустить `python ocr_empty_pages.py` без `--tessdata-dir`. Повторный запуск OCR обрабатывает только страницы, где текст короче 20 символов.
+
+Для построения поискового индекса после OCR запустить:
+
+```bash
+python build_index.py
+```
+
+Проверить поиск на train без ключа LLM можно командой `python eval_retrieval.py`.
+
+Модель эмбеддингов скачивается при первом запуске в `index/model_cache/`. Перед оценкой нужно задать переменную окружения `LLM_API_KEY`. После этого прогон запускается из корня репозитория:
+
+```bash
+python -m eval.evaluator_excel data/test.jsonl --output outputs/test_results.xlsx
+```
+
+### Результат на test
+
+Полный прогон 141 вопроса записан в [outputs/test_results.xlsx](outputs/test_results.xlsx). Средние по всем вопросам:
+
+| Метрика | Среднее |
+| --- | ---: |
+| `context_recall` | 0,688416 |
+| `context_precision` | 0,184397 |
+| `answer_correctness` | 0,687943 |
+| `time`, с | 1,810230 |
