@@ -23,7 +23,7 @@ class RateLimiter:
             now = monotonic()
             while self.calls and now - self.calls[0] >= 61:
                 self.calls.popleft()
-            if len(self.calls) < 10:
+            if len(self.calls) < 8:
                 self.calls.append(now)
                 return
             sleep(max(0.1, 61 - (now - self.calls[0])))

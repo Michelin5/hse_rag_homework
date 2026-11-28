@@ -187,4 +187,4 @@ python -m eval.evaluator_excel data/test.jsonl --output outputs/test_results.xls
 | `context_recall` | 0,688416 |
 | `context_precision` | 0,184397 |
 | `answer_correctness` | 0,687943 |
-| `time`, с | 1,810230 |
+| `time`, с | 1,652424 |
